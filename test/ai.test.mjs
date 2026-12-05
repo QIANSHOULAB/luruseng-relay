@@ -14,7 +14,7 @@ let dev, BASE;
 
 // ---------------------------------------------------------------- 假的 Claude
 const seen = [];                 // 上游收到的：{key, version, body}
-const next = [];                 // 接下来怎么回：[status, body, headers?]；空了就回成功
+const next = [];                 // 接下来怎么回：[status, body, headers?, 晚几毫秒?]；空了就回成功
 const OK = (model = 'claude-opus-5-5', usage = { input_tokens: 1000, output_tokens: 200, cache_creation_input_tokens: 600, cache_read_input_tokens: 0, cache_creation: { ephemeral_5m_input_tokens: 600, ephemeral_1h_input_tokens: 0 } }) =>
   [200, { id: 'msg_x', type: 'message', role: 'assistant', model, content: [{ type: 'thinking', thinking: '' }, { type: 'text', text: '{"records":[]}' }], stop_reason: 'end_turn', usage }];
 const up = http.createServer((req, res) => {
@@ -22,9 +22,11 @@ const up = http.createServer((req, res) => {
   req.on('data', (c) => chunks.push(c));
   req.on('end', () => {
     seen.push({ key: req.headers['x-api-key'], version: req.headers['anthropic-version'], body: Buffer.concat(chunks).toString() });
-    const [st, body, extra] = next.length ? next.shift() : OK();
-    res.writeHead(st, { 'content-type': 'application/json', ...(extra || {}) });
-    res.end(typeof body === 'string' ? body : JSON.stringify(body));
+    const [st, body, extra, wait] = next.length ? next.shift() : OK();
+    setTimeout(() => {
+      res.writeHead(st, { 'content-type': 'application/json', ...(extra || {}) });
+      res.end(typeof body === 'string' ? body : JSON.stringify(body));
+    }, wait || 0);
   });
 });
 
@@ -220,6 +222,24 @@ test('quota: 503 quota, upstream left alone for the window, then one probe; good
   assert.deepEqual(st.pcs, ['desk']);
   assert.equal((await ask(room, cid)).status, 200);
   butler.close();
+});
+
+test('while the probe is on its way the others are told to retry, not that the credit is gone', async () => {
+  const { room, cid } = await setup();
+  next.push([402, { type: 'error', error: { type: 'billing_error', message: 'billing' } }]);
+  assert.equal((await ask(room, cid)).status, 503);
+  await sleep(3200);
+  next.push([...OK(), null, 1200]);                      // 试探的这一个慢慢回
+  const n0 = seen.length;
+  const probe = ask(room, cid);
+  for (let i = 0; i < 100 && seen.length === n0; i++) await sleep(20);
+  const other = await ask(room, cid);
+  assert.equal(other.status, 429);
+  assert.equal(other.headers.get('retry-after'), '30');
+  assert.equal((await other.json()).why, 'probing');
+  assert.equal(seen.length, n0 + 1);
+  assert.equal((await probe).status, 200);
+  assert.equal((await ask(room, cid)).status, 200);
 });
 
 test('a day has a limit per cid; too big a body is refused before anything', async () => {

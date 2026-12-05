@@ -6,6 +6,7 @@
 // - 门禁：cid 在 clients 表里、没被撤；每个 cid 一天最多 AI_DAY_MAX 次（新加坡时间的一天）；正文最大 AI_MAX_BYTES。
 // - 额度用完（上游 400 且 message 带 credit balance，或者 402）：记成「歇着」，6 小时里 /ai/messages 直接回 503 {why:"quota"}，不打上游；
 //   过了 6 小时放一个真请求去试（同一时间只放一个），成了就醒，没成再歇 6 小时。歇了、醒了都在大管家的 WebSocket 上说一声 {"t":"ai"}。
+//   试探还在路上时别的请求回 429 {why:"probing"} + retry-after（348）：设备等一会儿再来；回 quota 的话它们会整个歇 30 分钟。
 // - 记账：只从回答的 usage 记次数和 tokens（含缓存读写），按价目表折美元，按月（新加坡时间）、按模型分。不记内容。
 // - 免费档：等上游的那 10～60 秒在 Worker 里等（Worker 等网络不算 CPU），Durable Object 只做门禁、记账两下快的。
 //   请求体不 JSON.parse（几 MB 的 base64 会撞 10ms CPU）：直接流给上游；回答小，从回答里读 usage。
@@ -28,6 +29,7 @@ const MAX_BYTES = 10_000_000;          // 一张照片缩到大脑看的尺寸�
 const DAY_MAX = 400;                   // 一个 cid 一天最多几次（一张照片两遍，对不上第三遍：够一天一百多张）
 const REST_MS = 6 * 3600_000;          // 额度用完歇多久再试
 const PROBE_MS = 300_000;              // 试探的那一个这么久没回，再放下一个
+const PROBE_RETRY_S = 30;              // 试探还在路上：别的过这么久再来（设备连撞 3 次才走老办法，盖得住一张 60 秒）
 const UP_MS = 240_000;                 // 等上游最多多久（Opus low 认一张一般 10～60 秒）
 const SGT = 8 * 3600_000;
 
@@ -194,7 +196,7 @@ export class Ai {
     let probe = false;
     if (rest) {
       if (now < rest.until) return json({ why: 'quota', until: rest.until }, 503);
-      if (rest.probeAt && now - rest.probeAt < this.probeMs) return json({ why: 'quota', until: rest.probeAt + this.probeMs, probing: true }, 503);
+      if (rest.probeAt && now - rest.probeAt < this.probeMs) return json({ why: 'probing' }, 429, { 'retry-after': String(PROBE_RETRY_S) });
       rest.probeAt = now;
       this.set('rest', rest);
       probe = true;
